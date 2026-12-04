@@ -105,6 +105,12 @@
   details.mini{margin-top:6px}
   details.mini summary{font-weight:500;font-size:.88rem;color:var(--accent)}
   details.mini input{margin-top:6px}
+  #pastePanel{margin-top:10px;border-top:1px solid var(--line);padding-top:10px}
+  #pasteText{font:16px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+  .qwarn{background:var(--amber-bg);color:var(--amber);border-radius:12px;padding:10px 12px;margin:0 0 12px;font-size:.9rem}
+  .qwarn b{display:block;margin-bottom:2px}
+  .qwarn .btnrow{margin:8px 0 0}
+  .corr{font-size:.8rem;color:var(--muted);margin-top:6px}
   .disclaimer{font-size:.8rem;color:var(--muted);margin-top:14px}
   .err{color:var(--red);font-size:.9rem;margin-top:6px}
 </style>
@@ -140,6 +146,12 @@
   <div class="btnrow">
     <label class="btn primary"><input type="file" accept="image/*" capture="environment" id="camInput" hidden>📷 Take photo</label>
     <label class="btn"><input type="file" accept="image/*" id="fileInput" hidden>🖼 Choose image</label>
+    <button type="button" id="pasteToggle">📋 Paste text</button>
+  </div>
+  <div id="pastePanel" hidden>
+    <p class="hint" style="margin-top:0"><b>Most accurate on iPhone:</b> use the phone's built-in Live Text. In the Camera app, point at the label and tap the Live Text button in the corner (or open the photo in Photos and touch and hold the text), then <b>Select All → Copy</b> and paste below. It all happens on the phone, offline.</p>
+    <textarea id="pasteText" rows="5" placeholder="Paste the label text here"></textarea>
+    <div class="btnrow"><button type="button" id="pasteClip">Paste from clipboard</button><button type="button" class="primary" id="pasteCheck">Check this text</button></div>
   </div>
   <div class="drop" id="drop">or drop / paste an image here</div>
   <p class="hint">Tips: fill the frame with the ingredients panel, avoid glare, keep it sharp. Curved bottles work best photographed straight-on with the text centred.</p>
@@ -149,6 +161,7 @@
   <h2>3 · Processing</h2>
   <div class="status" id="status"></div>
   <div class="bar"><div id="barFill"></div></div>
+  <div id="qualityWarn"></div>
   <div class="stages" id="stages"></div>
   <div class="viewer"><canvas id="viewer" width="10" height="10"></canvas></div>
 
@@ -216,6 +229,7 @@
   <h3>Text read from the label</h3>
   <div class="legend" id="legend"></div>
   <div class="ocrtext" id="ocrView"></div>
+  <div class="corr" id="corrections"></div>
   <textarea id="ocrEdit" hidden></textarea>
   <div class="btnrow"><button id="editBtn">✏️ Fix text</button><button class="primary" id="recheckBtn" hidden>Re-check allergens</button></div>
   <p class="disclaimer">OCR can misread or miss words, and labels change. Treat this as a helper, not a guarantee — always read the actual label yourself before eating, especially for severe allergies.</p>
@@ -245,10 +259,11 @@
       </select>
     </div>
     <div class="ctl">
-      <label class="t">Image sent to OCR</label>
+      <label class="t">Reading passes</label>
       <select id="ocrSrc">
-        <option value="bin">Black &amp; white (recommended)</option>
-        <option value="gray">Cleaned grayscale</option>
+        <option value="both">Both, merged (most accurate, ~2× slower)</option>
+        <option value="bin">Black &amp; white only</option>
+        <option value="gray">Cleaned grayscale only</option>
       </select>
     </div>
     <p class="hint">The OCR engine (Tesseract.js) and its language data download from cdn.jsdelivr.net the first time, then are cached by your browser. Images never leave your device.</p>
@@ -740,7 +755,8 @@ const makeCurveMap = cv => (x, y, o) => { o[0] = x; o[1] = y + cv.f(x, y); };
 /* ====================================================================
    App state & pipeline
    ==================================================================== */
-const WORK_MAX = 1200, FULL_MAX = 3000, ANA_WIN = 25;
+const BLUR_LIMIT = 0.11;   // calibrated: above this, Tesseract accuracy falls off quickly
+const WORK_MAX = 1200, FULL_MAX = 4096, ANA_WIN = 25;   // 4096 keeps a 12 MP iPhone photo at full detail
 const state = { img: null, rot90: 0, full: null, work: null, workColor: null, manualQuad: null, autoQuad: null,
   stages: [], sel: 'bw', finalBin: null, finalGray: null, ocr: null, editedText: null, rotatedCanvas: null, lastAngle: 0 };
 
@@ -761,6 +777,7 @@ async function buildBase() {
   const wc = document.createElement('canvas'); wc.width = Math.max(1, Math.round(fullC.width * s)); wc.height = Math.max(1, Math.round(fullC.height * s));
   const ctx = wc.getContext('2d'); ctx.imageSmoothingQuality = 'high'; ctx.drawImage(fullC, 0, 0, wc.width, wc.height);
   state.workColor = wc; state.work = canvasLuma(wc, true);
+  fullC.width = fullC.height = 0;   // free the big canvas right away (iOS memory limits)
 }
 
 async function runPipeline() {
@@ -818,6 +835,8 @@ async function runPipeline() {
   const win = clamp(odd(Math.round((crop.period ? crop.period * S : 48) * 1.1)), 15, 151);
   const fbin = cleanComponents(despeckle(sauvola(fin, win, k), fin.w, fin.h), fin.w, fin.h, 0.25, 4, crop.period ? crop.period * S : null);
 
+  state.quality = assessQuality(fin, crop.period ? crop.period * S : null);
+  renderQuality();
   state.finalGray = grayToCanvas(fin);
   state.finalBin = binToCanvas(fbin, fin.w, fin.h);
   state.rotatedCanvas = grayToCanvas(rotated);
@@ -837,7 +856,7 @@ async function runPipeline() {
 
 function renderFinal(chain, crop, S, invert, bg) {
   const W = Math.max(1, Math.round(crop.w * S)), H = Math.max(1, Math.round(crop.h * S)), o = makeGray(W, H);
-  const full = state.full, ww = state.work.w, wh = state.work.h, fsx = full.w / ww, fsy = full.h / wh, c = bg.cell, p = [0, 0];
+  const full = state.full, ww = state.work.w, wh = state.work.h, fsx = full.w / ww, fsy = full.h / wh, c = bg.cell, p = [0, 0], rh = new Float64Array(256);
   for (let v = 0; v < H; v++) {
     for (let u = 0; u < W; u++) {
       let x = crop.x + (u + 0.5) / S - 0.5, y = crop.y + (v + 0.5) / S - 0.5;
@@ -845,12 +864,48 @@ function renderFinal(chain, crop, S, invert, bg) {
       const i = v * W + u;
       if (x < -0.5 || y < -0.5 || x > ww - 0.5 || y > wh - 0.5) { o.d[i] = 255; continue; }
       let raw = sample(full, (x + 0.5) * fsx - 0.5, (y + 0.5) * fsy - 0.5);
+      rh[raw > 255 ? 255 : raw | 0]++;
       if (invert) raw = 255 - raw;
       const b = sample(bg.g, (x + 0.5) / c - 0.5, (y + 0.5) / c - 0.5);
       o.d[i] = Math.min(255, 255 * raw / Math.max(b, 8));
     }
   }
+  o.rawHist = rh;
   return o;
+}
+
+/* ---------- photo quality: blur & glare ---------- */
+function pctHist(h, q) { let n = 0; for (const v of h) n += v; let c = 0; for (let i = 0; i < h.length; i++) { c += h[i]; if (c >= q * n) return i; } return h.length - 1; }
+// Blur = how wide letter edges are compared with the line spacing (independent of zoom/resolution).
+function measureBlur(g, period) {
+  if (!period) return null;
+  const { w, h, d } = g, hist = new Float64Array(256);
+  for (let i = 0; i < d.length; i += 3) hist[d[i] | 0]++;
+  const ink = pctHist(hist, 0.03), paper = pctHist(hist, 0.6), contrast = paper - ink;
+  if (contrast < 40) return null;
+  const gh = new Float64Array(512), thr = 0.15 * contrast, step = Math.max(1, Math.round(Math.sqrt(w * h / 1.5e6)));
+  for (let y = 1; y < h - 1; y += step) for (let x = 1; x < w - 1; x += step) {
+    const i = y * w + x, gx = (d[i + 1] - d[i - 1]) / 2, gy = (d[i + w] - d[i - w]) / 2, m = Math.sqrt(gx * gx + gy * gy);
+    if (m > thr) gh[Math.min(511, m | 0)]++;
+  }
+  const g90 = pctHist(gh, 0.9); if (g90 <= 0) return null;
+  return (contrast / g90) / period;      // edge width as a fraction of line spacing
+}
+function assessQuality(fin, periodFin) {
+  const blur = measureBlur(fin, periodFin);
+  const rh = fin.rawHist; let n = 0, sat = 0; for (let i = 0; i < 256; i++) { n += rh[i]; if (i >= 250) sat += rh[i]; }
+  const paper = pctHist(rh, 0.6), satFrac = n ? sat / n : 0;
+  return { blur, blurry: blur != null && blur > BLUR_LIMIT, noText: !periodFin, glare: satFrac > 0.015 && paper < 228, satFrac };
+}
+function renderQuality() {
+  const q = state.quality, box = $('#qualityWarn');
+  if (!q || (!q.blurry && !q.glare && !q.noText)) { box.innerHTML = ''; return; }
+  const msgs = [];
+  if (q.noText) msgs.push('<b>Couldn\'t find clear lines of text.</b>The photo may be blurry or too far away, or may not show the ingredients. Fill the frame with the ingredients panel.');
+  if (q.blurry && !q.noText) msgs.push('<b>The photo looks blurry.</b>Hold the phone steady, tap the label on screen to focus, and don\'t get too close — the camera can\'t focus closer than a few inches.');
+  if (q.glare) msgs.push('<b>There\'s glare on the label.</b>Tilt the label or phone slightly so the shine moves off the text, or turn away from bright lights.');
+  box.innerHTML = '<div class="qwarn">' + msgs.join('<br>') + '<div class="btnrow"><button type="button" id="retake">📷 Retake photo</button></div></div>';
+  $('#retake').onclick = () => $('#camInput').click();
 }
 
 /* ---------- stage strip & viewer ---------- */
@@ -930,50 +985,103 @@ function edPos(e) { const c = $('#cornerCanvas'), r = c.getBoundingClientRect();
 /* ====================================================================
    OCR (Tesseract.js)
    ==================================================================== */
-let worker = null, workerLang = null;
+let worker = null, workerLang = null, ocrPass = { i: 1, n: 1 };
 function ocrLogger(m) {
   if (!m || !m.status) return;
   const pct = m.progress != null ? Math.round(m.progress * 100) : null;
-  const label = m.status === 'recognizing text' ? 'Reading text' : m.status.charAt(0).toUpperCase() + m.status.slice(1);
-  const frac = m.status === 'recognizing text' ? 0.7 + 0.3 * (m.progress || 0) : 0.66;
+  const reading = m.status === 'recognizing text';
+  const label = reading ? 'Reading text' + (ocrPass.n > 1 ? ' (pass ' + ocrPass.i + ' of ' + ocrPass.n + ')' : '') : m.status.charAt(0).toUpperCase() + m.status.slice(1);
+  const frac = reading ? 0.68 + 0.32 * ((ocrPass.i - 1) + (m.progress || 0)) / ocrPass.n : 0.66;
   setStatus(label + (pct != null ? ' · ' + pct + '%' : '') + '…', frac);
 }
 async function getWorker(lang) {
   if (worker && workerLang === lang) return worker;
   if (worker) { try { await worker.terminate(); } catch (e) {} worker = null; }
-  if (!window.Tesseract) throw new Error('The OCR engine could not be loaded. It is downloaded from cdn.jsdelivr.net the first time — check your internet connection and reload.');
+  if (!window.Tesseract) throw new Error('The OCR engine could not be loaded. It is downloaded from cdn.jsdelivr.net the first time — check your internet connection and reload. (You can still use “Paste text”.)');
   worker = await Tesseract.createWorker(lang, 1, { logger: ocrLogger });
   workerLang = lang; return worker;
 }
 async function runOCR() {
-  const canvas = $('#ocrSrc').value === 'gray' ? state.finalGray : state.finalBin; if (!canvas) return;
+  if (!state.finalBin) return;
+  const mode = $('#ocrSrc').value;
+  const passes = mode === 'both' ? [state.finalBin, state.finalGray] : [mode === 'gray' ? state.finalGray : state.finalBin];
   setStatus('Starting OCR engine…', 0.66);
   const w = await getWorker($('#lang').value);
   await w.setParameters({ tessedit_pageseg_mode: $('#psm').value, preserve_interword_spaces: '1', user_defined_dpi: '300' });
-  const { data } = await w.recognize(canvas);
-  state.ocr = buildOcr(data); state.editedText = null;
+  const reads = [];
+  for (let i = 0; i < passes.length; i++) {
+    ocrPass = { i: i + 1, n: passes.length };
+    const { data } = await w.recognize(passes[i]);
+    reads.push(extractLines(data));
+  }
+  const merged = reads.length > 1 ? mergeReads(reads[0], reads[1]) : reads[0];
+  const corrections = correctLines(merged.lines);
+  state.ocr = composeOcr(merged);
+  state.ocr.corrections = corrections;
+  state.ocr.passTexts = reads.length > 1 ? reads.map(r => r.lines.length ? linesText(r.lines) : r.text) : [];
+  state.editedText = null;
   $('#ocrEdit').hidden = true; $('#ocrView').hidden = false; $('#recheckBtn').hidden = true; $('#editBtn').textContent = '✏️ Fix text';
   renderResults();
   state.sel = 'bw'; renderStages();
-  setStatus('Done · OCR confidence ' + Math.round(data.confidence || 0) + '%', 1);
+  setStatus('Done · OCR confidence ' + Math.round(state.ocr.confidence) + '%' + (reads.length > 1 ? ' · 2 passes merged' : ''), 1);
 }
-function buildOcr(data) {
-  const words = [], parts = []; let pos = 0;
-  const lines = (data.lines && data.lines.length) ? data.lines : null;
-  if (lines && lines[0].words) {
-    lines.forEach((ln, li) => {
-      if (li) { parts.push('\n'); pos += 1; }
-      ln.words.forEach((wd, wi) => {
-        const t = (wd.text || '').trim(); if (!t) return;
-        if (wi && parts.length && parts[parts.length - 1] !== '\n') { parts.push(' '); pos += 1; }
-        words.push({ s: pos, e: pos + t.length, b: wd.bbox }); parts.push(t); pos += t.length;
-      });
-    });
-    const text = parts.join(''), cw = new Int32Array(text.length).fill(-1);
-    words.forEach((w, i) => { for (let k = w.s; k < w.e; k++) cw[k] = i; });
-    return { text, words, charWord: cw, confidence: data.confidence || 0 };
+function extractLines(data) {
+  const lines = (data.lines || []).map(ln => ({ words: (ln.words || []).map(wd => ({ t: (wd.text || '').trim(), b: wd.bbox, c: wd.confidence == null ? 50 : wd.confidence })).filter(w => w.t) })).filter(l => l.words.length);
+  return { lines, text: data.text || '', conf: data.confidence || 0 };
+}
+const linesText = lines => lines.map(l => l.words.map(w => w.t).join(' ')).join('\n');
+function boxIoU(a, b) {
+  const ix = Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0), iy = Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0);
+  if (ix <= 0 || iy <= 0) return 0;
+  const inter = ix * iy, u = (a.x1 - a.x0) * (a.y1 - a.y0) + (b.x1 - b.x0) * (b.y1 - b.y0) - inter;
+  return u > 0 ? inter / u : 0;
+}
+/* Merge two readings of the same image: keep the more confident version of each word,
+   and add confident words that only one pass found. */
+function mergeReads(A, B) {
+  if (!A.lines.length || !B.lines.length) return A.lines.length ? A : B;
+  // start from the pass with more recognisable ingredient words (Tesseract's own confidence can mislead)
+  const L = lexicon(), isWord = t => { const n = normText(t).replace(/[^a-z]/g, ''); return n.length >= 4 && inLex(n, L); };
+  const score = R => { let k = 0; for (const l of R.lines) for (const w of l.words) if (isWord(w.t)) k++; return k + R.conf / 100; };
+  const base = score(A) >= score(B) ? A : B, other = base === A ? B : A;
+  const lines = base.lines.map(l => ({ words: l.words.map(w => Object.assign({}, w)) }));
+  const ow = other.lines.flatMap(l => l.words).map(w => Object.assign({ used: false }, w));
+  for (const l of lines) for (const w of l.words) {
+    let best = null, bi = 0;
+    for (const o of ow) { const v = boxIoU(w.b, o.b); if (v > bi) { bi = v; best = o; } }
+    if (best && bi > 0.3) {
+      best.used = true;
+      if (best.t !== w.t) {
+        const bw = isWord(w.t), ow = isWord(best.t);
+        if ((ow && !bw) || (ow === bw && best.c > w.c + 5)) { w.from = w.t; w.t = best.t; w.c = best.c; }
+      }
+    }
   }
-  return { text: data.text || '', words: [], charWord: null, confidence: data.confidence || 0 };
+  for (const o of ow) {
+    if (o.used || o.c < 60 || lines.some(l => l.words.some(w => boxIoU(w.b, o.b) > 0.1))) continue;
+    let bl = null, bo = 0;
+    for (const l of lines) {
+      const y0 = Math.min(...l.words.map(w => w.b.y0)), y1 = Math.max(...l.words.map(w => w.b.y1));
+      const r = (Math.min(y1, o.b.y1) - Math.max(y0, o.b.y0)) / Math.max(1, o.b.y1 - o.b.y0);
+      if (r > bo) { bo = r; bl = l; }
+    }
+    if (bl && bo > 0.5) { bl.words.push(o); bl.words.sort((a, b) => a.b.x0 - b.b.x0); } else lines.push({ words: [o] });
+  }
+  return { lines, text: '', conf: Math.max(A.conf, B.conf) };
+}
+function composeOcr(read) {
+  if (!read.lines.length) return { text: read.text, words: [], charWord: null, confidence: read.conf };
+  const words = [], parts = []; let pos = 0;
+  read.lines.forEach((ln, li) => {
+    if (li) { parts.push('\n'); pos++; }
+    ln.words.forEach((wd, wi) => {
+      if (wi) { parts.push(' '); pos++; }
+      words.push({ s: pos, e: pos + wd.t.length, b: wd.b }); parts.push(wd.t); pos += wd.t.length;
+    });
+  });
+  const text = parts.join(''), cw = new Int32Array(text.length).fill(-1);
+  words.forEach((w, i) => { for (let k = w.s; k < w.e; k++) cw[k] = i; });
+  return { text, words, charWord: cw, confidence: read.conf };
 }
 
 /* ====================================================================
@@ -1066,6 +1174,66 @@ const MARK_STYLE = {
   d: { fill: 'rgba(130,70,230,.26)', stroke: '#7a3fe0' }, s: { fill: 'rgba(40,110,220,.24)', stroke: '#2f6fd6' }
 };
 const CHIPS = ['Milk','Egg','Peanut','Tree nuts','Wheat','Gluten','Soy','Fish','Shellfish','Sesame','Mustard','Celery','Lupin','Sulphites','Molluscs','Corn'];
+
+/* Ingredient vocabulary used to fix OCR near-misses ("lecithln" → "lecithin") */
+const LEXICON_EXTRA = `ingredients contains contain traces allergy advice allergens facility manufactured processed produced factory equipment
+following organic enriched bleached unbleached wholegrain whole grain grains refined natural
+sugar sugars salt water flour flours niacin riboflavin thiamine thiamin mononitrate folic acid acids iron reduced citric ascorbic vitamin vitamins mineral minerals
+oil oils palm kernel canola rapeseed sunflower safflower olive vegetable cottonseed coconut cocoa chocolate dark milk white vanilla extract
+flavor flavour flavors flavours flavoring flavouring flavourings flavorings starch starches modified maltodextrin dextrose glucose fructose syrup syrups
+corn honey molasses yeast extracts baking soda sodium bicarbonate potassium calcium carbonate phosphate phosphates chloride sulfate sulphate magnesium zinc oxide
+emulsifier emulsifiers stabilizer stabilizers stabiliser stabilisers thickener thickeners gelling agent agents gum gums xanthan guar gellan locust bean carrageenan pectin agar gelatin gelatine
+rice oats barley malt malted rye spelt semolina durum bran germ wheatgerm powder powdered dried dehydrated concentrate concentrated juice juices puree pulp fruit fruits
+apple orange lemon lime strawberry strawberries raspberry raspberries banana cherry cherries grape grapes raisins sultanas dates figs cranberries blueberries apricot peach pear mango pineapple
+almonds cashews walnuts pecans hazelnuts pistachios macadamias peanuts seeds seed linseed flaxseed chia pumpkin poppy quinoa millet sorghum buckwheat amaranth
+garlic onion onions spices spice paprika turmeric pepper black cinnamon ginger nutmeg cumin coriander oregano basil parsley thyme rosemary herbs chilli chili cayenne
+tomato tomatoes paste pasta noodles vinegar wine cider distilled balsamic sauce soy soybean soya tofu egg eggs whites yolk yolks albumen
+skimmed skim cream butter cheese cheddar mozzarella parmesan whey casein caseinate lactose yogurt yoghurt buttermilk nonfat solids protein proteins isolate hydrolyzed hydrolysed textured
+fiber fibre inulin chicory cellulose microcrystalline cornstarch tapioca potato potatoes arrowroot cassava
+preservative preservatives antioxidant antioxidants tocopherol tocopherols mixed colour color colours colors coloring colouring annatto beet beetroot carmine cochineal caramel carotene beta chlorophyll spirulina
+acidity regulator regulators lactic malic tartaric fumaric acetic propionic raising leavening ammonium diphosphate pyrophosphate monocalcium aluminum aluminium
+sorbitol maltitol xylitol erythritol stevia glycerol glycerin glycerine sucrose invert brown cane demerara muscovado icing
+meat beef pork chicken turkey bacon anchovy anchovies tuna salmon shrimp prawns crab lobster mussels
+mustard celery sesame lupin sulphites sulfites sulphur sulfur dioxide crustaceans molluscs shellfish fish nuts gluten wheat
+artificial synthetic sweetener sweeteners sweetened benzoate sorbate propionate nitrite nitrate glutamate inosinate guanylate ribonucleotides
+hydrogenated partially interesterified polysorbate lecithin lecithins diglycerides monoglycerides stearoyl lactylate`;
+let LEXICON = null;
+function lexicon() {
+  if (LEXICON) return LEXICON;
+  const set = new Set(), add = t => { for (const w of normText(t).split(/[^a-z]+/)) if (w.length >= 4) set.add(w); };
+  add(LEXICON_EXTRA);
+  for (const g of GROUPS) { g.terms.forEach(add); g.keys.forEach(add); }
+  for (const [n, ts] of DYES.concat(SYNTH)) { add(n); ts.forEach(add); }
+  LEXICON = [...set];
+  return LEXICON;
+}
+const inLex = (w, L) => L.includes(w) || (w.endsWith('s') && L.includes(w.slice(0, -1))) || (w.endsWith('es') && L.includes(w.slice(0, -2)));
+function matchCase(src, dst) {
+  if (src === src.toUpperCase() && /[A-Z]/.test(src)) return dst.toUpperCase();
+  if (src[0] === src[0].toUpperCase() && src[0] !== src[0].toLowerCase()) return dst[0].toUpperCase() + dst.slice(1);
+  return dst;
+}
+/* Fix low-confidence words that are one look-alike letter away from exactly one ingredient word.
+   Confident words are never touched. */
+function correctLines(lines) {
+  const L = lexicon(), done = [];
+  for (const l of lines) for (const w of l.words) {
+    if (w.c >= 85) continue;
+    const m = w.t.match(/^([^\p{L}\d]*)([\p{L}\d|]+)([^\p{L}\d|]*)$/u); if (!m) continue;
+    const core = m[2], n = normText(core).replace(/[1|]/g, 'l').replace(/0/g, 'o').replace(/5/g, 's');
+    if (n.length < 5 || /[^a-z]/.test(n) || inLex(n, L)) continue;
+    const lim = n.length >= 9 ? 1 : n.length >= 7 ? 0.8 : 0.4;
+    let best = null, bd = 9, tie = false;
+    const alt = n.replace(/rn/g, 'm').replace(/vv/g, 'w');          // "Thiarnine" → "thiamine"
+    for (const cand of L) {
+      if (Math.abs(cand.length - n.length) > 1 && Math.abs(cand.length - alt.length) > 1) continue;
+      const d = Math.min(lev(n, cand), alt !== n ? lev(alt, cand) : 9);
+      if (d < bd) { bd = d; best = cand; tie = false; } else if (d === bd && cand !== best) tie = true;
+    }
+    if (best && bd <= lim && !tie) { const fixed = m[1] + matchCase(core, best) + m[3]; done.push([w.t, fixed]); w.t = fixed; }
+  }
+  return done;
+}
 
 const normText = s => s.normalize('NFKD').replace(/[̀-ͯ]/g, '').toLowerCase();
 function cleanTok(n) {
@@ -1236,6 +1404,19 @@ function renderResults() {
   const text = state.editedText != null ? state.editedText : state.ocr.text;
   const list = parseList($('#allergyList').value);
   const { toks, results } = findAllergens(text, list, $('#expand').checked);
+  // safety net: anything one reading pass saw that the merged text lost becomes "Check"
+  const passTexts = state.editedText == null && state.ocr.passTexts ? state.ocr.passTexts : [];
+  for (const pt of passTexts) {
+    const pr = findAllergens(pt, list, $('#expand').checked).results;
+    pr.forEach((p, i) => {
+      const r = results[i]; if (p.status === 'none' || r.status === 'found' || r.status === 'trace') return;
+      const words = p.hits.filter(h => h.level === 2).map(h => h.word.replace(/\s+/g, ' '));
+      if (!words.length) return;
+      r.extra = r.extra || [];
+      for (const w of words) if (!r.extra.includes(w)) r.extra.push(w);
+      if (r.status === 'none') r.status = 'possible';
+    });
+  }
   const banner = $('#banner'), rows = $('#allergenRows');
   const found = results.filter(r => r.status === 'found'), trace = results.filter(r => r.status === 'trace'), poss = results.filter(r => r.status === 'possible');
   const conf = Math.round(state.ocr.confidence);
@@ -1249,6 +1430,9 @@ function renderResults() {
       (poss.length ? '<small>Also check: ' + poss.map(r => esc(r.entry)).join(', ') + '</small>' : '') + '</div>';
   } else if (poss.length) html = '<div class="banner amber">Possible match — check the label: ' + poss.map(r => esc(r.entry)).join(', ') + '<small>The text was unclear or matched a related ingredient.</small></div>';
   else html = '<div class="banner green">✓ None of your listed allergens were found in the text read.<small>That is not a guarantee — OCR can miss words. Read the label to confirm.</small></div>';
+  const q = state.quality;
+  if (!state.ocr.pasted && state.editedText == null && q && (q.blurry || q.glare) && toks.length >= 5)
+    html += '<div class="banner amber" style="font-weight:500">The photo ' + (q.blurry && q.glare ? 'is blurry and has glare' : q.blurry ? 'is blurry' : 'has glare') + ', so some words may have been missed. A retake (or “Paste text” with Live Text) is more reliable.</div>';
   if (lowConf && list.length && toks.length >= 5) html += '<div class="banner amber" style="font-weight:500">OCR confidence is low (' + conf + '%). Results may be incomplete — try another photo or use “Fix text”.</div>';
   banner.innerHTML = html;
 
@@ -1265,8 +1449,9 @@ function renderResults() {
       if (h.trace) notes.push('in a “may contain” warning');
       return s + (notes.length ? ' (' + notes.join(', ') + ')' : '');
     }).join(' · ');
+    const ex = r.extra && r.extra.length ? (det ? ' · ' : '') + 'one reading pass saw ' + r.extra.slice(0, 3).map(w => '“' + esc(w) + '”').join(', ') : '';
     return '<li><span class="pill ' + pill[0] + '">' + pill[1] + '</span><div><div class="name">' + esc(r.entry) + '</div>' +
-      (det ? '<div class="det">' + det + (uniq.length > 6 ? ' …' : '') + '</div>' : '') + '</div></li>';
+      (det || ex ? '<div class="det">' + det + (uniq.length > 6 ? ' …' : '') + ex + '</div>' : '') + '</div></li>';
   }).join('');
 
   const st = findStatements(text);
@@ -1274,6 +1459,10 @@ function renderResults() {
 
   // additives (dyes / synthetic)
   const addRes = ADD_CATS.filter(c => $('#' + c.id).checked).map(c => Object.assign({ c }, findAdditives(text, toks, c.list, $('#' + c.extra).value)));
+  for (const a of addRes) for (const pt of passTexts) {          // names only one pass saw: listed with "?", not highlighted
+    const seen = new Set(a.hits.map(h => h.name));
+    for (const h of findAdditives(pt, tokenize(pt), a.c.list, $('#' + a.c.extra).value).hits) if (!seen.has(h.name)) { seen.add(h.name); a.hits.push({ s: -1, e: -1, level: 1, name: h.name, word: h.word }); }
+  }
   $('#additives').innerHTML = addRes.length ? '<h3>Additives</h3><ul class="rows">' + addRes.map(a => {
     const byName = new Map(); for (const h of a.hits) if (!byName.has(h.name) || h.level > byName.get(h.name)) byName.set(h.name, h.level);
     if (!byName.size) return '<li><span class="pill none">None seen</span><div><div class="name"><span class="swatch sw-' + a.c.key + '"></span>' + a.c.label + '</div>' +
@@ -1285,7 +1474,7 @@ function renderResults() {
   // highlighted text: allergens win over dyes, dyes over synthetic
   const marks = [];
   for (const r of results) for (const h of r.hits) marks.push({ s: h.s, e: h.e, cls: h.level === 2 ? 'f' : 'p', pri: h.level === 2 ? 0 : 1 });
-  addRes.forEach((a, ai) => { for (const h of a.hits) marks.push({ s: h.s, e: h.e, cls: a.c.key, pri: 2 + ai }); });
+  addRes.forEach((a, ai) => { for (const h of a.hits) if (h.s >= 0) marks.push({ s: h.s, e: h.e, cls: a.c.key, pri: 2 + ai }); });
   marks.sort((a, b) => a.s - b.s || a.pri - b.pri);
   const legend = [['f', 'Allergen'], ['p', 'Check']].concat(addRes.map(a => [a.c.key, a.c.key === 'd' ? 'Artificial dye' : 'Synthetic']));
   $('#legend').innerHTML = legend.map(([k, l]) => '<span><span class="swatch sw-' + k + '"></span>' + l + '</span>').join('');
@@ -1293,10 +1482,12 @@ function renderResults() {
   for (const m of marks) { if (m.s < pos) continue; out += esc(text.slice(pos, m.s)) + '<mark class="' + m.cls + '">' + esc(text.slice(m.s, m.e)) + '</mark>'; pos = m.e; }
   out += esc(text.slice(pos));
   $('#ocrView').innerHTML = out || '<span style="color:var(--muted)">(no text found)</span>';
+  const corr = state.editedText == null && state.ocr.corrections ? state.ocr.corrections : [];
+  $('#corrections').innerHTML = corr.length ? 'Auto-corrected: ' + corr.slice(0, 12).map(([a, b]) => esc(a) + ' → ' + esc(b)).join(', ') + (corr.length > 12 ? ' …' : '') : '';
 
   // word boxes on the image (only while the text is the original OCR output)
   const boxes = [];
-  if (state.editedText == null && state.ocr.charWord) {
+  if (state.editedText == null && state.ocr.charWord && !state.ocr.pasted) {
     for (const m of marks) {
       const ws = new Set(); for (let k = m.s; k < m.e; k++) { const w = state.ocr.charWord[k]; if (w >= 0) ws.add(w); }
       for (const w of ws) { const b = state.ocr.words[w].b; boxes.push({ x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1, cls: m.cls }); }
@@ -1381,8 +1572,26 @@ $('#saveImg').onclick = () => {
     document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 4000);
   }, 'image/png');
 };
-['lang', 'psm', 'ocrSrc'].forEach(id => $('#' + id).addEventListener('change', e => { store.set(id, e.target.value); schedule('ocr'); }));
-$('#lang').value = store.get('lang', 'eng'); $('#psm').value = store.get('psm', '3'); $('#ocrSrc').value = store.get('ocrSrc', 'bin');
+['lang', 'psm'].forEach(id => $('#' + id).addEventListener('change', e => { store.set(id, e.target.value); schedule('ocr'); }));
+$('#ocrSrc').addEventListener('change', e => { store.set('passes', e.target.value); schedule('ocr'); });
+$('#lang').value = store.get('lang', 'eng'); $('#psm').value = store.get('psm', '3'); $('#ocrSrc').value = store.get('passes', 'both');
+
+/* ---------- paste text (iPhone Live Text) ---------- */
+$('#pasteToggle').onclick = () => { const pnl = $('#pastePanel'); pnl.hidden = !pnl.hidden; if (!pnl.hidden) $('#pasteText').focus(); };
+function checkPasted() {
+  const t = $('#pasteText').value.trim(); if (!t) { $('#pasteText').focus(); return; }
+  state.ocr = { text: t, words: [], charWord: null, confidence: 100, pasted: true, corrections: [], passTexts: [] };
+  state.editedText = null; state.lastMatch = null;
+  $('#ocrEdit').hidden = true; $('#ocrView').hidden = false; $('#recheckBtn').hidden = true; $('#editBtn').textContent = '✏️ Fix text';
+  renderResults();
+  $('#resCard').scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+$('#pasteCheck').onclick = checkPasted;
+$('#pasteText').addEventListener('paste', () => setTimeout(checkPasted, 50));
+$('#pasteClip').onclick = async () => {
+  try { const t = await navigator.clipboard.readText(); if (t && t.trim()) { $('#pasteText').value = t; checkPasted(); return; } } catch (e) {}
+  $('#pasteText').focus(); $('#pasteText').placeholder = 'Touch and hold here, then tap Paste';
+};
 
 $('#editBtn').onclick = () => {
   const ta = $('#ocrEdit'), editing = !ta.hidden;

@@ -26,6 +26,13 @@ Photograph an ingredients label on your phone. The photo is converted to clean b
 
 The first scan needs an internet connection, because the OCR engine (about 10 MB, from cdn.jsdelivr.net) downloads then. After that it's cached, and the app should open and scan offline.
 
+## Getting the most accurate results
+
+- **Paste text (most accurate):** use the iPhone's built-in Live Text. In the Camera app, point at the label, tap the Live Text button, then Select All → Copy. Tap **Paste text** in the app. This works offline.
+- **Photos:** the app warns you if a photo is blurry or has glare, and offers a retake.
+- **Two reading passes:** by default each photo is read twice (black & white and grayscale) and the results are merged word by word. You can switch to one pass under OCR settings for speed.
+- **Auto-correction:** unclear words that are one letter off from an ingredient name are corrected (e.g. "lecithln" → "lecithin"), and the corrections are listed under the text.
+
 ## Updating
 
 After you change any file, edit the `VERSION` line at the top of `sw.js` (for example `v1` → `v2`) and commit. Then fully close and reopen the app on the phone so it picks up the new version.
