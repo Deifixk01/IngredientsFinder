@@ -569,8 +569,35 @@ function inkPoints(bin, w, h, maxPts = 30000) {
   for (let i = 0; i < bin.length; i++) if (bin[i] && (c++ % stride === 0)) { xs.push(i % w); ys.push((i / w) | 0); }
   return { xs: Float32Array.from(xs), ys: Float32Array.from(ys), n: xs.length };
 }
+/* Keep only letter-sized marks: barcode bars, table rules, frames and big shapes are dropped,
+   because their long straight edges would otherwise decide the rotation. */
+function glyphMask(bin, w, h) {
+  const lab = new Int32Array(w * h).fill(-1), boxes = [], st = [];
+  for (let s = 0; s < bin.length; s++) {
+    if (!bin[s] || lab[s] >= 0) continue;
+    const id = boxes.length; st.length = 0; st.push(s); lab[s] = id;
+    let x0 = w, x1 = 0, y0 = h, y1 = 0, a = 0;
+    while (st.length) {
+      const i = st.pop(), x = i % w, y = (i / w) | 0; a++;
+      if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+      if (x > 0 && bin[i - 1] && lab[i - 1] < 0) { lab[i - 1] = id; st.push(i - 1); }
+      if (x < w - 1 && bin[i + 1] && lab[i + 1] < 0) { lab[i + 1] = id; st.push(i + 1); }
+      if (y > 0 && bin[i - w] && lab[i - w] < 0) { lab[i - w] = id; st.push(i - w); }
+      if (y < h - 1 && bin[i + w] && lab[i + w] < 0) { lab[i + w] = id; st.push(i + w); }
+    }
+    boxes.push({ bw: x1 - x0 + 1, bh: y1 - y0 + 1, a });
+  }
+  // typical letter size = median of the larger of width/height (rotation-independent)
+  const sizes = boxes.filter(b => b.a >= 8 && Math.max(b.bw, b.bh) >= 4).map(b => Math.max(b.bw, b.bh)).sort((p, q) => p - q);
+  if (sizes.length < 20) return bin;
+  const med = sizes[sizes.length >> 1];
+  const keep = boxes.map(b => b.a >= 4 && Math.max(b.bw, b.bh) <= 2.5 * med && Math.max(b.bw, b.bh) >= 0.3 * med && b.a / (b.bw * b.bh) < 0.85);
+  const out = new Uint8Array(w * h);
+  for (let i = 0; i < bin.length; i++) if (bin[i] && keep[lab[i]]) out[i] = 1;
+  return out;
+}
 function estimateSkew(bin, w, h, maxDeg, step) {
-  const P = inkPoints(bin, w, h);
+  const P = inkPoints(glyphMask(bin, w, h), w, h);
   if (P.n < 60) return 0;
   const off = Math.ceil(Math.hypot(w, h) / 2) + 2, hist = new Float64Array(2 * off + 1), cx = w / 2, cy = h / 2;
   const score = deg => {
@@ -706,7 +733,7 @@ function bestShift(a, b, M) {
 
 /* Estimate how text lines bend across the width: returns quadratic offset y(x) or null */
 function estimateCurvature(bin, w, h, y0, y1) {
-  const N = 12, L = y1 - y0; if (L < 24 || w < 48) return null;
+  const N = 14, L = y1 - y0; if (L < 24 || w < 64) return null;
   const prof = [], ink = new Float64Array(N), total = new Float64Array(L);
   for (let s = 0; s < N; s++) {
     const x0 = Math.floor(s * w / N), x1 = Math.floor((s + 1) * w / N), p = new Float64Array(L);
@@ -743,8 +770,23 @@ function estimateCurvature(bin, w, h, y0, y1) {
   const [A, B, C] = sol;
   let rss = 0, ws = 0; for (const [t, v, wt] of pts) { const e = v - (A * t * t + B * t + C); rss += wt * e * e; ws += wt; }
   const rms = Math.sqrt(rss / ws);
-  if (rms > 0.35 * P || Math.abs(A) > 3 * P) return null;
-  return { A, B, P, f: x => { const t = (x - w / 2) / (w / 2); return A * t * t + B * t; } };
+  if (Math.abs(A) > 3 * P) return null;
+  const quad = x => { const t = (x - w / 2) / (w / 2); return A * t * t + B * t; };
+  if (rms <= 0.12 * P) return { A, B, P, f: quad };
+  // a smooth curve doesn't fit (e.g. a fold near one end): follow the measured, lightly smoothed offsets
+  const xs = [], ys = [];
+  for (let s = 0; s < N; s++) if (!isNaN(off[s])) { xs.push((s + 0.5) * w / N); ys.push(off[s]); }
+  const sm = ys.map((v, i) => (ys[Math.max(0, i - 1)] + 2 * v + ys[Math.min(ys.length - 1, i + 1)]) / 4);
+  let res = 0; for (let i = 0; i < ys.length; i++) res += (ys[i] - sm[i]) ** 2;
+  if (Math.sqrt(res / ys.length) > 0.3 * P) return null;                 // too noisy to trust
+  const c0 = quad(w / 2), base = (() => { let k = 0; while (k < xs.length - 1 && xs[k + 1] < w / 2) k++; return sm[k]; })();
+  const f = x => {
+    let v;
+    if (x <= xs[0]) v = sm[0]; else if (x >= xs[xs.length - 1]) v = sm[sm.length - 1];
+    else { let k = 0; while (xs[k + 1] < x) k++; const t = (x - xs[k]) / (xs[k + 1] - xs[k]); v = sm[k] + (sm[k + 1] - sm[k]) * t; }
+    return v - base + c0;
+  };
+  return { A, B, P, f };
 }
 function estimateCurvatureFull(bin, w, h) {
   const whole = estimateCurvature(bin, w, h, 0, h); if (!whole) return null;
@@ -902,6 +944,7 @@ async function runPipeline() {
 
   state.fin = fin; state.fbin = fbin; state.finPeriod = crop.period ? crop.period * S : null;
   state.quality = assessQuality(fin, crop.period ? crop.period * S : null);
+  if (invert) state.quality.glare = false;     // white print on a dark pack is not glare
   renderQuality();
   state.finalGray = grayToCanvas(fin);
   state.finalGray2 = grayToCanvas(fin.alt);   // same image with the smoother background: helps on blurry photos
@@ -1522,11 +1565,12 @@ function correctLines(lines) {
     const m = w.t.match(/^([^\p{L}\d]*)([\p{L}\d|]+)([^\p{L}\d|]*)$/u); if (!m) continue;
     const core = m[2], n = normText(core).replace(/[1|]/g, 'l').replace(/0/g, 'o').replace(/5/g, 's');
     if (n.length < 4 || /[^a-z]/.test(n) || inLex(n, L)) continue;
-    const lim = n.length >= 9 ? 1 : n.length >= 7 ? 0.8 : 0.4;
+    const lim = n.length >= 10 ? 2 : n.length >= 9 ? 1 : n.length >= 7 ? 0.8 : 0.4;   // long words: up to two errors
     let best = null, bd = 9, tie = false;
     const alt = n.replace(/rn/g, 'm').replace(/vv/g, 'w');          // "Thiarnine" → "thiamine"
     for (const cand of L) {
-      if (Math.abs(cand.length - n.length) > 1 && Math.abs(cand.length - alt.length) > 1) continue;
+      const dl = n.length >= 7 ? 2 : 1;
+      if (Math.abs(cand.length - n.length) > dl && Math.abs(cand.length - alt.length) > dl) continue;
       const d = Math.min(lev(n, cand), alt !== n ? lev(alt, cand) : 9);
       if (d < bd) { bd = d; best = cand; tie = false; } else if (d === bd && cand !== best) tie = true;
     }
