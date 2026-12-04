@@ -1,7 +1,7 @@
 // Service worker: lets the app open without a connection and keeps the OCR
 // engine files (from cdn.jsdelivr.net) cached after the first scan.
 // Bump VERSION when you change any of the app files so phones pick up the update.
-const VERSION = 'allergen-scan-v4';
+const VERSION = 'allergen-scan-v5';
 const SHELL = ['./', './index.html', './manifest.webmanifest', './apple-touch-icon.png', './icon-192.png', './icon-512.png'];
 const TESSERACT = 'https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js';
 

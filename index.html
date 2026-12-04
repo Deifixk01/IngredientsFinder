@@ -164,6 +164,7 @@
   <div id="qualityWarn"></div>
   <div class="stages" id="stages"></div>
   <div class="viewer"><canvas id="viewer" width="10" height="10"></canvas></div>
+  <div class="btnrow"><button type="button" id="cropBtn">✂️ Crop to just the ingredients</button></div>
 
   <details id="adjust">
     <summary>Adjust processing</summary>
@@ -202,6 +203,16 @@
 
     <label class="check"><input type="checkbox" id="lines" checked> <span>Straighten curved text lines</span></label>
 
+    <div class="ctl">
+      <label class="t">Colour channel <span id="channelVal">auto</span></label>
+      <select id="channel">
+        <option value="auto">Auto – best contrast for the print</option>
+        <option value="lum">Natural grayscale</option>
+        <option value="red">Red (dark print on red/orange packs)</option>
+        <option value="green">Green</option>
+        <option value="blue">Blue (dark print on blue/yellow packs)</option>
+      </select>
+    </div>
     <div class="ctl">
       <label class="t">Text colour</label>
       <select id="polarity">
@@ -261,8 +272,8 @@
     <div class="ctl">
       <label class="t">Reading passes</label>
       <select id="ocrSrc">
-        <option value="all">Tesseract ×2 + PaddleOCR, merged (most accurate)</option>
-        <option value="both">Tesseract ×2, merged</option>
+        <option value="all">Tesseract ×3 + PaddleOCR, merged (most accurate)</option>
+        <option value="both">Tesseract ×3, merged</option>
         <option value="bin">Black &amp; white only</option>
         <option value="gray">Cleaned grayscale only</option>
       </select>
@@ -400,29 +411,39 @@ function despeckle(b, w, h) {
   return o;
 }
 
-/* Remove ink blobs that are not text: ones touching the border, very large ones
-   (frames, edges, shadows) and tiny specks. 8-connected labelling. */
+/* Remove ink that is not text: specks, blobs touching the border, and very large blobs
+   (frames, edges between coloured areas, shadows). Parts of a large blob that sit among
+   letter-sized marks are kept, so words touching an edge or a line aren't erased with it. */
 function cleanComponents(b, w, h, maxFrac = 0.4, minPx = 4, period = null) {
-  const seen = new Uint8Array(w * h), stack = [], px = [];
+  const lab = new Int32Array(w * h).fill(-1), comps = [], stack = [];
   const lim = period ? 3 * period : 0, mw = Math.max(w * maxFrac, lim), mh = Math.max(h * maxFrac, lim);
   for (let s = 0; s < b.length; s++) {
-    if (!b[s] || seen[s]) continue;
-    stack.length = 0; px.length = 0; stack.push(s); seen[s] = 1;
-    let x0 = w, x1 = 0, y0 = h, y1 = 0;
+    if (!b[s] || lab[s] >= 0) continue;
+    const id = comps.length; stack.length = 0; stack.push(s); lab[s] = id;
+    let x0 = w, x1 = 0, y0 = h, y1 = 0, n = 0;
     while (stack.length) {
-      const i = stack.pop(); px.push(i);
-      const x = i % w, y = (i / w) | 0;
+      const i = stack.pop(), x = i % w, y = (i / w) | 0; n++;
       if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
       for (let dy = -1; dy <= 1; dy++) {
         const yy = y + dy; if (yy < 0 || yy >= h) continue;
         for (let dx = -1; dx <= 1; dx++) {
           const xx = x + dx; if (xx < 0 || xx >= w) continue;
-          const j = yy * w + xx; if (b[j] && !seen[j]) { seen[j] = 1; stack.push(j); }
+          const j = yy * w + xx; if (b[j] && lab[j] < 0) { lab[j] = id; stack.push(j); }
         }
       }
     }
     const touches = x0 === 0 || y0 === 0 || x1 === w - 1 || y1 === h - 1;
-    if (touches || (x1 - x0) > mw || (y1 - y0) > mh || px.length < minPx) for (const i of px) b[i] = 0;
+    comps.push({ kind: n < minPx ? 0 : (touches || (x1 - x0) > mw || (y1 - y0) > mh) ? 2 : 1 });   // 0 speck, 1 letter-sized, 2 large
+  }
+  // density of letter-sized marks on a coarse grid
+  const cs = clamp(Math.round((period || 40) * 0.7), 6, 60), gw = Math.ceil(w / cs), gh = Math.ceil(h / cs), grid = new Uint32Array(gw * gh);
+  for (let i = 0; i < b.length; i++) if (b[i] && comps[lab[i]].kind === 1) grid[((i / w | 0) / cs | 0) * gw + ((i % w) / cs | 0)]++;
+  const near = (gx, gy) => { let c = 0; for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) { const x = gx + dx, y = gy + dy; if (x >= 0 && y >= 0 && x < gw && y < gh) c += grid[y * gw + x]; } return c / (9 * cs * cs); };
+  const dens = new Float32Array(gw * gh); for (let gy = 0; gy < gh; gy++) for (let gx = 0; gx < gw; gx++) dens[gy * gw + gx] = near(gx, gy);
+  for (let i = 0; i < b.length; i++) {
+    if (!b[i]) continue; const k = comps[lab[i]].kind;
+    if (k === 0) b[i] = 0;
+    else if (k === 2 && dens[((i / w | 0) / cs | 0) * gw + ((i % w) / cs | 0)] < 0.05) b[i] = 0;
   }
   return b;
 }
@@ -458,11 +479,31 @@ function drawImageRot(img, rot90, maxDim) {
   ctx.translate(c.width / 2, c.height / 2); ctx.rotate(rot90 * Math.PI / 2); ctx.drawImage(img, -w / 2, -h / 2, w, h);
   return c;
 }
-function canvasLuma(c, asFloat) {
+const CHANNELS = { lum: [0.299, 0.587, 0.114], red: [1, 0, 0], green: [0, 1, 0], blue: [0, 0, 1] };
+function canvasLuma(c, asFloat, wts = CHANNELS.lum) {
   const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data, n = c.width * c.height;
-  const o = asFloat ? new Float32Array(n) : new Uint8Array(n);
-  for (let i = 0, j = 0; i < n; i++, j += 4) o[i] = 0.299 * d[j] + 0.587 * d[j + 1] + 0.114 * d[j + 2];
+  const o = asFloat ? new Float32Array(n) : new Uint8Array(n), [a, b, e] = wts;
+  for (let i = 0, j = 0; i < n; i++, j += 4) o[i] = a * d[j] + b * d[j + 1] + e * d[j + 2];
   return { w: c.width, h: c.height, d: o };
+}
+/* Pick the colour channel in which the print stands out most from what's around it
+   (e.g. the red channel turns a red can white, so black print gets ~2× the contrast). */
+function chooseChannel(c, lightText) {
+  const s = Math.min(1, 700 / Math.max(c.width, c.height)), t = document.createElement('canvas');
+  t.width = Math.max(1, Math.round(c.width * s)); t.height = Math.max(1, Math.round(c.height * s));
+  t.getContext('2d').drawImage(c, 0, 0, t.width, t.height);
+  const prep = g => (lightText ? invertGray(g) : g);
+  const L = prep(canvasLuma(t, true, CHANNELS.lum)), ink = sauvola(L, 15, 0.3);   // where the print is (black is dark in every channel)
+  let n = 0; for (let i = 0; i < ink.length; i++) n += ink[i];
+  if (n < 200) return { pick: 'lum', scores: {} };
+  const scores = {};
+  for (const k of Object.keys(CHANNELS)) {
+    const g = prep(canvasLuma(t, true, CHANNELS[k])), m = boxBlur(g, 7), hist = new Float64Array(256);
+    for (let i = 0; i < ink.length; i++) if (ink[i]) hist[clamp(Math.round(m.d[i] - g.d[i]), 0, 255)]++;
+    scores[k] = pctHist(hist, 0.5);                    // typical print-vs-surroundings contrast
+  }
+  let pick = 'lum'; for (const k in scores) if (scores[k] > scores[pick] * 1.25 && scores[k] > (pick === 'lum' ? 0 : scores[pick])) pick = k;
+  return { pick, scores };
 }
 
 /* ====================================================================
@@ -484,11 +525,30 @@ function detectInverted(g) {
   return bright > dark * 1.2;
 }
 
-function estimateBackground(g) {
+function minFilter(g, r) { return invertGray(maxFilter(invertGray(g), r)); }
+/* Typical stroke thickness: median length of horizontal ink runs. */
+function strokeWidth(g) {
+  const s = Math.min(1, 700 / Math.max(g.w, g.h)), sm = s < 1 ? scaleGray(g, g.w * s, g.h * s) : g;
+  const b = sauvola(sm, 21, 0.25), runs = [];
+  for (let y = 0; y < sm.h; y += 2) { let r = 0; for (let x = 0; x < sm.w; x++) { if (b[y * sm.w + x]) r++; else if (r) { if (r < 40) runs.push(r); r = 0; } } }
+  if (runs.length < 50) return 3 / s;
+  runs.sort((a, b) => a - b);
+  return runs[runs.length >> 1] / s;
+}
+/* Paper brightness everywhere: a grayscale "closing" (max then min filter) just wider than the
+   strokes. Unlike a plain max/blur it keeps sharp edges between differently coloured areas,
+   so no dark halo forms along them (the halo used to swallow nearby words). */
+/* The original smooth estimate: better when the photo is blurry (letters smear together). */
+function estimateBackgroundSmooth(g) {
   const cell = Math.max(2, Math.round(Math.max(g.w, g.h) / 160));
   let s = maxPool(boxBlur(g, 1), cell);
   s = maxFilter(s, 1); s = boxBlur(s, 1);
   return { g: s, cell };
+}
+function estimateBackground(g) {
+  const r = clamp(Math.round(strokeWidth(g) * 3), 3, 30);
+  let s = maxFilter(g, r); s = minFilter(s, r); s = boxBlur(s, 1);
+  return { g: s, cell: 1 };
 }
 function normalize(g, bg) {
   const o = makeGray(g.w, g.h), c = bg.cell;
@@ -773,11 +833,15 @@ function setStatus(t, frac) { $('#status').textContent = t; if (frac != null) $(
 async function buildBase() {
   setStatus('Loading image…', 0.02); await tick();
   const fullC = drawImageRot(state.img, 0, FULL_MAX);
-  state.full = canvasLuma(fullC, false);
   const s = Math.min(1, WORK_MAX / Math.max(fullC.width, fullC.height));
   const wc = document.createElement('canvas'); wc.width = Math.max(1, Math.round(fullC.width * s)); wc.height = Math.max(1, Math.round(fullC.height * s));
   const ctx = wc.getContext('2d'); ctx.imageSmoothingQuality = 'high'; ctx.drawImage(fullC, 0, 0, wc.width, wc.height);
-  state.workColor = wc; state.work = canvasLuma(wc, true);
+  const chSel = $('#channel').value;
+  state.channel = chSel === 'auto' ? chooseChannel(wc, $('#polarity').value === 'light').pick : chSel;
+  const wts = CHANNELS[state.channel];
+  state.full = canvasLuma(fullC, false, wts);
+  state.workColor = wc; state.work = canvasLuma(wc, true, wts);
+  $('#channelVal').textContent = (chSel === 'auto' ? 'auto · ' : '') + ({ lum: 'natural', red: 'red', green: 'green', blue: 'blue' })[state.channel];
   fullC.width = fullC.height = 0;   // free the big canvas right away (iOS memory limits)
 }
 
@@ -786,7 +850,7 @@ async function runPipeline() {
   setStatus('Converting to grayscale…', 0.05); await tick();
   const invert = p.polarity === 'light' ? true : p.polarity === 'dark' ? false : detectInverted(W0);
   const gi = invert ? invertGray(W0) : W0;
-  const bg = estimateBackground(gi), norm = normalize(gi, bg);
+  const bg = estimateBackground(gi), bgSmooth = estimateBackgroundSmooth(gi), norm = normalize(gi, bg);
 
   setStatus('Rotating to align text…', 0.15); await tick();
   const angle = p.angleAuto ? estimateSkew(sauvola(norm, ANA_WIN, 0.25), norm.w, norm.h, 90, 1) : p.angle;
@@ -831,7 +895,7 @@ async function runPipeline() {
   S = clamp(S, 1, Math.max(1, fs * 1.6));
   if (crop.w * crop.h * S * S > 6e6) S = Math.sqrt(6e6 / (crop.w * crop.h));
   S = Math.max(0.5, Math.min(S, 4200 / Math.max(crop.w, crop.h)));
-  const fin = renderFinal(chain, crop, S, invert, bg);
+  const fin = renderFinal(chain, crop, S, invert, bg, bgSmooth);
   const k = 0.42 - 0.004 * p.bold;
   const win = clamp(odd(Math.round((crop.period ? crop.period * S : 48) * 1.1)), 15, 151);
   const fbin = cleanComponents(despeckle(sauvola(fin, win, k), fin.w, fin.h), fin.w, fin.h, 0.25, 4, crop.period ? crop.period * S : null);
@@ -840,6 +904,7 @@ async function runPipeline() {
   state.quality = assessQuality(fin, crop.period ? crop.period * S : null);
   renderQuality();
   state.finalGray = grayToCanvas(fin);
+  state.finalGray2 = grayToCanvas(fin.alt);   // same image with the smoother background: helps on blurry photos
   state.finalBin = binToCanvas(fbin, fin.w, fin.h);
   state.rotatedCanvas = grayToCanvas(rotated);
   state.stages = [
@@ -856,23 +921,24 @@ async function runPipeline() {
   setStatus('Image ready · ' + fin.w + '×' + fin.h + 'px', 0.65);
 }
 
-function renderFinal(chain, crop, S, invert, bg) {
-  const W = Math.max(1, Math.round(crop.w * S)), H = Math.max(1, Math.round(crop.h * S)), o = makeGray(W, H);
+function renderFinal(chain, crop, S, invert, bg, bg2) {
+  const W = Math.max(1, Math.round(crop.w * S)), H = Math.max(1, Math.round(crop.h * S)), o = makeGray(W, H), o2 = makeGray(W, H), c2 = bg2.cell;
   const full = state.full, ww = state.work.w, wh = state.work.h, fsx = full.w / ww, fsy = full.h / wh, c = bg.cell, p = [0, 0], rh = new Float64Array(256);
   for (let v = 0; v < H; v++) {
     for (let u = 0; u < W; u++) {
       let x = crop.x + (u + 0.5) / S - 0.5, y = crop.y + (v + 0.5) / S - 0.5;
       for (let m = chain.length - 1; m >= 0; m--) { chain[m](x, y, p); x = p[0]; y = p[1]; }
       const i = v * W + u;
-      if (x < -0.5 || y < -0.5 || x > ww - 0.5 || y > wh - 0.5) { o.d[i] = 255; continue; }
+      if (x < -0.5 || y < -0.5 || x > ww - 0.5 || y > wh - 0.5) { o.d[i] = 255; o2.d[i] = 255; continue; }
       let raw = sample(full, (x + 0.5) * fsx - 0.5, (y + 0.5) * fsy - 0.5);
       rh[raw > 255 ? 255 : raw | 0]++;
       if (invert) raw = 255 - raw;
       const b = sample(bg.g, (x + 0.5) / c - 0.5, (y + 0.5) / c - 0.5);
       o.d[i] = Math.min(255, 255 * raw / Math.max(b, 8));
+      o2.d[i] = Math.min(255, 255 * raw / Math.max(sample(bg2.g, (x + 0.5) / c2 - 0.5, (y + 0.5) / c2 - 0.5), 8));
     }
   }
-  o.rawHist = rh;
+  o.rawHist = rh; o.alt = o2;
   return o;
 }
 
@@ -1006,7 +1072,7 @@ async function getWorker(lang) {
 async function runOCR() {
   if (!state.finalBin) return;
   const mode = $('#ocrSrc').value, usePaddle = mode === 'all';
-  const passes = mode === 'all' || mode === 'both' ? [state.finalBin, state.finalGray] : [mode === 'gray' ? state.finalGray : state.finalBin];
+  const passes = mode === 'all' || mode === 'both' ? [state.finalBin, state.finalGray, state.finalGray2] : [mode === 'gray' ? state.finalGray : state.finalBin];
   const nPass = passes.length + (usePaddle ? 1 : 0);
   setStatus('Starting OCR engine…', 0.66);
   const w = await getWorker($('#lang').value);
@@ -1029,8 +1095,10 @@ async function runOCR() {
     }
   }
   // fix near-miss words in every reading first, so the vote compares corrected words
-  const allFixes = []; for (const r of reads) allFixes.push(...correctLines(r.lines));
-  const merged = reads.length > 1 ? mergeReads(reads) : reads[0];
+  const allFixes = []; for (const r of reads) { allFixes.push(...correctLines(r.lines)); r.lines = dropJunkLines(r.lines); }
+  state.lastReads = reads;
+  const merged0 = reads.length > 1 ? mergeReads(reads) : reads[0];
+  const merged = Object.assign({}, merged0, { lines: dropJunkLines(merged0.lines) });
   allFixes.push(...correctLines(merged.lines));
   const mergedWords = new Set(merged.lines.flatMap(l => l.words.map(w => w.t)));
   const seenFix = new Set(), corrections = allFixes.filter(([a, b]) => mergedWords.has(b) && !seenFix.has(a + '→' + b) && seenFix.add(a + '→' + b));
@@ -1044,7 +1112,10 @@ async function runOCR() {
   setStatus('Done · OCR confidence ' + Math.round(state.ocr.confidence) + '%' + (reads.length > 1 ? ' · ' + reads.length + ' passes merged' : '') + paddleNote, 1);
 }
 function extractLines(data) {
-  const lines = (data.lines || []).map(ln => ({ words: (ln.words || []).map(wd => ({ t: (wd.text || '').trim(), b: wd.bbox, c: wd.confidence == null ? 50 : wd.confidence })).filter(w => w.t) })).filter(l => l.words.length);
+  let lines = (data.lines || []).map(ln => ({ words: (ln.words || []).map(wd => ({ t: (wd.text || '').trim(), b: wd.bbox, c: wd.confidence == null ? 50 : wd.confidence })).filter(w => w.t) })).filter(l => l.words.length);
+  // drop "words" read off specks far smaller than the surrounding text
+  const hs = lines.flatMap(l => l.words.map(w => w.b.y1 - w.b.y0)).sort((a, b) => a - b), mh = hs.length ? hs[hs.length >> 1] : 0;
+  if (mh) lines = lines.map(l => ({ words: l.words.filter(w => (w.b.y1 - w.b.y0) >= 0.4 * mh || /^[.,;:)(*%-]+$/.test(w.t)) })).filter(l => l.words.length);
   return { lines, text: data.text || '', conf: data.confidence || 0 };
 }
 const linesText = lines => lines.map(l => l.words.map(w => w.t).join(' ')).join('\n');
@@ -1064,7 +1135,8 @@ function mergeReads(reads) {
   const norm = t => normText(t).replace(/[^a-z0-9]/g, '');
   const isWord = t => { const n = norm(t); return n.length >= 4 && /^[a-z]+$/.test(n) && inLex(n, L); };
   const score = R => { let k = 0; for (const l of R.lines) for (const w of l.words) if (isWord(w.t)) k++; return k + R.conf / 100; };
-  rs.sort((a, b) => score(b) - score(a));
+  // start from a Tesseract reading (exact word boxes); PaddleOCR's boxes are estimates, so it only votes
+  rs.sort((a, b) => ((a.engine === 'paddle') - (b.engine === 'paddle')) || score(b) - score(a));
   const base = rs[0], others = rs.slice(1);
   const area = b => Math.max(1, (b.x1 - b.x0) * (b.y1 - b.y0));
   const ovMin = (a, b) => {                       // overlap as a share of the smaller box (PaddleOCR boxes are approximate)
@@ -1073,10 +1145,12 @@ function mergeReads(reads) {
   };
   const sameWord = (a, b) => {
     const r = (a.x1 - a.x0) / Math.max(1, b.x1 - b.x0);
-    return boxIoU(a, b) > 0.3 || (ovMin(a, b) > 0.6 && r > 0.4 && r < 2.5);
+    return r > 0.5 && r < 2 && (boxIoU(a, b) > 0.3 || ovMin(a, b) > 0.6);
   };
+  // a replacement must be a different reading of the SAME word, not a neighbouring word
+  const similar = (a, b) => { const x = norm(a), y = norm(b); return !!x && !!y && lev(x, y) <= Math.max(1, Math.round(0.4 * Math.max(x.length, y.length))); };
   const lines = base.lines.map(l => ({ words: l.words.map(w => Object.assign({}, w)) }));
-  const pools = others.map(R => R.lines.flatMap(l => l.words).map(w => Object.assign({ used: false }, w)));
+  const pools = others.map(R => R.lines.flatMap(l => l.words).map(w => Object.assign({ used: false, paddle: R.engine === 'paddle' }, w)));
   for (const l of lines) for (const w of l.words) {
     const cands = [w];
     for (const pool of pools) {
@@ -1089,16 +1163,20 @@ function mergeReads(reads) {
     for (const c of cands) { const k = norm(c.t); if (!k) continue; if (!groups.has(k)) groups.set(k, []); groups.get(k).push(c); }
     let pick = w;
     const top = [...groups.values()].sort((a, b) => b.length - a.length || Math.max(...b.map(c => c.c)) - Math.max(...a.map(c => c.c)))[0];
-    if (top && top.length >= 2) pick = top.includes(w) ? w : top.reduce((a, b) => (b.c > a.c ? b : a));
-    else {
-      const words = cands.filter(c => isWord(c.t));
+    if (top && top.length >= 2 && !top.includes(w)) {
+      const best = top.reduce((a, b) => (b.c > a.c ? b : a));
+      if (top.some(c => !c.paddle) || similar(best.t, w.t)) pick = best;       // PaddleOCR alone can't outvote
+    } else if (!(top && top.length >= 2)) {
+      const words = cands.filter(c => c !== w && isWord(c.t) && similar(c.t, w.t));
       if (words.length && !isWord(w.t)) pick = words.reduce((a, b) => (b.c > a.c ? b : a));
-      else if (!words.length || isWord(w.t)) { const hi = cands.reduce((a, b) => (b.c > a.c ? b : a)); if (hi !== w && hi.c > w.c + 5 && (isWord(hi.t) || !isWord(w.t))) pick = hi; }
+      else { const hi = cands.filter(c => similar(c.t, w.t)).reduce((a, b) => (b.c > a.c ? b : a), w); if (hi !== w && hi.c > w.c + 5 && (isWord(hi.t) || !isWord(w.t))) pick = hi; }
     }
     if (pick !== w) { w.from = w.t; w.t = pick.t; w.c = pick.c; }
+    for (const c of cands) delete c.paddle;
   }
   for (const pool of pools) for (const o of pool) {
     if (o.used || o.c < 60) continue;
+    if (!isWord(o.t) && !(o.c >= 80 && /\p{L}{3,}/u.test(o.t))) continue;     // only add things that look like words
     if (lines.some(l => l.words.some(w => ovMin(w.b, o.b) > 0.3))) continue;
     let bl = null, bo = 0;
     for (const l of lines) {
@@ -1108,11 +1186,25 @@ function mergeReads(reads) {
     }
     const lh = o.b.y1 - o.b.y0;
     if (bl && bo > 0.5) {
-      if (bl.words.some(w => norm(w.t) === norm(o.t) && Math.abs(w.b.x0 - o.b.x0) < 2 * lh)) continue;   // same word, box drifted
-      const c = Object.assign({}, o); delete c.used; bl.words.push(c); bl.words.sort((a, b) => a.b.x0 - b.b.x0);
-    } else { const c = Object.assign({}, o); delete c.used; lines.push({ words: [c] }); }
+      if (bl.words.some(w => norm(w.t) === norm(o.t) && Math.abs(w.b.x0 - o.b.x0) < 8 * lh)) continue;   // same word, box drifted
+      const c = Object.assign({}, o); delete c.used; delete c.paddle; bl.words.push(c); bl.words.sort((a, b) => a.b.x0 - b.b.x0);
+    } else if (isWord(o.t)) { const c = Object.assign({}, o); delete c.used; delete c.paddle; lines.push({ words: [c] }); }
   }
   return { lines, text: '', conf: Math.max(...rs.map(r => r.conf)) };
+}
+/* Lines that are mostly symbols or low-confidence noise (textures, logos, the hand holding the can). */
+function dropJunkLines(lines) {
+  const L = lexicon();
+  return lines.filter(l => {
+    const txt = l.words.map(w => w.t).join(' '), letters = (txt.match(/\p{L}/gu) || []).length;
+    const conf = l.words.reduce((s, w) => s + w.c, 0) / l.words.length;
+    const realWords = l.words.filter(w => { const n = normText(w.t).replace(/[^a-z]/g, ''); return n.length >= 4 && inLex(n, L); }).length;
+    const longWords = l.words.filter(w => (w.t.match(/\p{L}/gu) || []).length >= 5).length;
+    if (realWords) return true;
+    // no recognisable ingredient words: keep only confident, word-like text (e.g. another language)
+    const wordy = l.words.filter(w => /^[^\p{L}]*\p{L}{3,}[^\p{L}]*$/u.test(w.t) && /[aeiouy]/i.test(w.t)).length;
+    return longWords > 0 && conf >= 70 && letters / Math.max(1, txt.replace(/\s/g, '').length) >= 0.75 && wordy >= l.words.length * 0.6;
+  });
 }
 function composeOcr(read) {
   if (!read.lines.length) return { text: read.text, words: [], charWord: null, confidence: read.conf };
@@ -1395,11 +1487,20 @@ sorbitol maltitol xylitol erythritol stevia glycerol glycerin glycerine sucrose 
 meat beef pork chicken turkey bacon anchovy anchovies tuna salmon shrimp prawns crab lobster mussels
 mustard celery sesame lupin sulphites sulfites sulphur sulfur dioxide crustaceans molluscs shellfish fish nuts gluten wheat
 artificial synthetic sweetener sweeteners sweetened benzoate sorbate propionate nitrite nitrate glutamate inosinate guanylate ribonucleotides
-hydrogenated partially interesterified polysorbate lecithin lecithins diglycerides monoglycerides stearoyl lactylate`;
+hydrogenated partially interesterified polysorbate lecithin lecithins diglycerides monoglycerides stearoyl lactylate
+root roots leaf leaves flower flowers bark berry berries fiber fibre inulin chicory cassava artichoke jerusalem marshmallow calendula kudzu nopal cactus
+stevia galanga alpinia caffeine green tea black coffee matcha himalayan pink mushroom mushrooms extract extracts carbonated sparkling mineral filtered purified
+lime limes juice concentrate natural flavors flavours fruit vegetable carrot carrots spinach kale cucumber hibiscus lavender chamomile mint peppermint spearmint
+elderflower elderberry ginseng ashwagandha turmeric probiotic probiotics prebiotic bacillus coagulans lactobacillus culture cultures enzymes
+monk allulose agave coconut nectar date maple sugar cane beet beets oat oats oatmeal rolled almond cashew walnut pecan pistachio hazelnut macadamia
+granola crisps crispy puffed rice wheat flakes cereal bread crumbs breadcrumbs batter wafer biscuit cookie cookies crackers pretzel pretzels chips
+salted unsalted roasted toasted smoked cured seasoning seasonings dressing marinade broth stock bouillon gravy ketchup mayonnaise relish pickles olives
+nutritional yeast folate cobalamin biotin pantothenate pyridoxine hydrochloride cholecalciferol ergocalciferol retinyl palmitate acetate tocopheryl phylloquinone
+iodide iodized selenium copper manganese chromium molybdenum fluoride electrolytes`;
 let LEXICON = null;
 function lexicon() {
   if (LEXICON) return LEXICON;
-  const set = new Set(), add = t => { for (const w of normText(t).split(/[^a-z]+/)) if (w.length >= 4) set.add(w); };
+  const set = new Set(), add = t => { for (const w of normText(t).split(/[^a-z]+/)) if (w.length >= 3) set.add(w); };
   add(LEXICON_EXTRA);
   for (const g of GROUPS) { g.terms.forEach(add); g.keys.forEach(add); }
   for (const [n, ts] of DYES.concat(SYNTH)) { add(n); ts.forEach(add); }
@@ -1420,7 +1521,7 @@ function correctLines(lines) {
     if (w.c >= 85) continue;
     const m = w.t.match(/^([^\p{L}\d]*)([\p{L}\d|]+)([^\p{L}\d|]*)$/u); if (!m) continue;
     const core = m[2], n = normText(core).replace(/[1|]/g, 'l').replace(/0/g, 'o').replace(/5/g, 's');
-    if (n.length < 5 || /[^a-z]/.test(n) || inLex(n, L)) continue;
+    if (n.length < 4 || /[^a-z]/.test(n) || inLex(n, L)) continue;
     const lim = n.length >= 9 ? 1 : n.length >= 7 ? 0.8 : 0.4;
     let best = null, bd = 9, tie = false;
     const alt = n.replace(/rn/g, 'm').replace(/vv/g, 'w');          // "Thiarnine" → "thiamine"
@@ -1740,6 +1841,11 @@ const drop = $('#drop');
 drop.addEventListener('drop', e => { const f = e.dataTransfer.files[0]; if (f) loadFile(f); });
 window.addEventListener('paste', e => { const it = [...(e.clipboardData || {}).items || []].find(i => i.type.startsWith('image/')); if (it) loadFile(it.getAsFile()); });
 
+$('#channel').addEventListener('change', async () => { if (!state.img || busy) return; await buildBase(); schedule('all'); });
+$('#cropBtn').onclick = () => {
+  $('#adjust').open = true; $('#persp').value = 'manual'; openEditor();
+  setTimeout(() => $('#cornerWrap').scrollIntoView({ behavior: 'smooth', block: 'center' }), 50);
+};
 const rerot = d => { if (!state.img) return; state.rot90 = (state.rot90 + d + 4) % 4; state.manualQuad = null; schedule('all'); };
 $('#rotL').onclick = () => rerot(-1);
 $('#rotR').onclick = () => rerot(1);
@@ -1750,7 +1856,7 @@ $('#cylAuto').addEventListener('change', e => { $('#cyl').disabled = e.target.ch
 $('#cyl').addEventListener('input', e => { $('#cylVal').textContent = e.target.value + '%'; });
 $('#cyl').addEventListener('change', () => schedule('all'));
 $('#lines').addEventListener('change', () => schedule('all'));
-$('#polarity').addEventListener('change', () => schedule('all'));
+$('#polarity').addEventListener('change', async () => { if (state.img && !busy && $('#channel').value === 'auto') await buildBase(); schedule('all'); });
 $('#bold').addEventListener('input', e => { $('#boldVal').textContent = e.target.value; });
 $('#bold').addEventListener('change', () => schedule('all'));
 $('#persp').addEventListener('change', e => {

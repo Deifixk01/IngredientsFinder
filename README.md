@@ -29,8 +29,8 @@ The first scan needs an internet connection, because the OCR engines download th
 ## Getting the most accurate results
 
 - **Paste text (most accurate):** use the iPhone's built-in Live Text. In the Camera app, point at the label, tap the Live Text button, then Select All → Copy. Tap **Paste text** in the app. This works offline.
-- **Photos:** the app warns you if a photo is blurry or has glare, and offers a retake.
-- **Three reading passes:** by default each photo is read three times: twice by Tesseract (black & white and grayscale) and once by PaddleOCR's PP-OCRv5 English model. The readings are merged word by word: a word two readers agree on wins, otherwise a real ingredient word wins. You can choose fewer passes under OCR settings.
+- **Photos:** the app warns you if a photo is blurry or has glare, and offers a retake. On coloured packaging it automatically reads the colour channel where the print stands out most (e.g. the red channel for black print on a red can). If the photo shows more than the ingredients, tap **✂️ Crop to just the ingredients** and drag the corners.
+- **Four reading passes:** by default each photo is read four times: three times by Tesseract (black & white, and two differently cleaned grayscale versions) and once by PaddleOCR's PP-OCRv5 English model. The readings are merged word by word: a word two readers agree on wins, otherwise a real ingredient word wins. You can choose fewer passes under OCR settings.
 - **Auto-correction:** unclear words that are one letter off from an ingredient name are corrected (e.g. "lecithln" → "lecithin"), and the corrections are listed under the text.
 
 ## Updating
