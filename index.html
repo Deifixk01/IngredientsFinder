@@ -261,12 +261,13 @@
     <div class="ctl">
       <label class="t">Reading passes</label>
       <select id="ocrSrc">
-        <option value="both">Both, merged (most accurate, ~2× slower)</option>
+        <option value="all">Tesseract ×2 + PaddleOCR, merged (most accurate)</option>
+        <option value="both">Tesseract ×2, merged</option>
         <option value="bin">Black &amp; white only</option>
         <option value="gray">Cleaned grayscale only</option>
       </select>
     </div>
-    <p class="hint">The OCR engine (Tesseract.js) and its language data download from cdn.jsdelivr.net the first time, then are cached by your browser. Images never leave your device.</p>
+    <p class="hint">The OCR engines download the first time you scan, then are cached so the app works offline: Tesseract.js (~10 MB, from cdn.jsdelivr.net) and PaddleOCR's PP-OCRv5 English model with ONNX Runtime (~19 MB, from huggingface.co and cdn.jsdelivr.net). PaddleOCR reads English/Latin text; other languages still use Tesseract. Images never leave your device.</p>
   </details>
 </section>
 </main>
@@ -835,6 +836,7 @@ async function runPipeline() {
   const win = clamp(odd(Math.round((crop.period ? crop.period * S : 48) * 1.1)), 15, 151);
   const fbin = cleanComponents(despeckle(sauvola(fin, win, k), fin.w, fin.h), fin.w, fin.h, 0.25, 4, crop.period ? crop.period * S : null);
 
+  state.fin = fin; state.fbin = fbin; state.finPeriod = crop.period ? crop.period * S : null;
   state.quality = assessQuality(fin, crop.period ? crop.period * S : null);
   renderQuality();
   state.finalGray = grayToCanvas(fin);
@@ -1003,19 +1005,35 @@ async function getWorker(lang) {
 }
 async function runOCR() {
   if (!state.finalBin) return;
-  const mode = $('#ocrSrc').value;
-  const passes = mode === 'both' ? [state.finalBin, state.finalGray] : [mode === 'gray' ? state.finalGray : state.finalBin];
+  const mode = $('#ocrSrc').value, usePaddle = mode === 'all';
+  const passes = mode === 'all' || mode === 'both' ? [state.finalBin, state.finalGray] : [mode === 'gray' ? state.finalGray : state.finalBin];
+  const nPass = passes.length + (usePaddle ? 1 : 0);
   setStatus('Starting OCR engine…', 0.66);
   const w = await getWorker($('#lang').value);
   await w.setParameters({ tessedit_pageseg_mode: $('#psm').value, preserve_interword_spaces: '1', user_defined_dpi: '300' });
   const reads = [];
   for (let i = 0; i < passes.length; i++) {
-    ocrPass = { i: i + 1, n: passes.length };
+    ocrPass = { i: i + 1, n: nPass };
     const { data } = await w.recognize(passes[i]);
     reads.push(extractLines(data));
   }
-  const merged = reads.length > 1 ? mergeReads(reads[0], reads[1]) : reads[0];
-  const corrections = correctLines(merged.lines);
+  let paddleNote = '';
+  if (usePaddle) {
+    const lbl = 'Reading text (pass ' + nPass + ' of ' + nPass + ' · PaddleOCR)';
+    setStatus(lbl + '…', 0.68 + 0.32 * (nPass - 1) / nPass);
+    try {
+      reads.push(await paddleRead(state.fin, state.fbin, state.finPeriod, f => setStatus(lbl + ' · ' + Math.round(f * 100) + '%…', 0.68 + 0.32 * (nPass - 1 + f) / nPass)));
+    } catch (e) {
+      console.warn('PaddleOCR', e);
+      paddleNote = ' · PaddleOCR unavailable (' + (e && e.message ? e.message : e) + '), used Tesseract only';
+    }
+  }
+  // fix near-miss words in every reading first, so the vote compares corrected words
+  const allFixes = []; for (const r of reads) allFixes.push(...correctLines(r.lines));
+  const merged = reads.length > 1 ? mergeReads(reads) : reads[0];
+  allFixes.push(...correctLines(merged.lines));
+  const mergedWords = new Set(merged.lines.flatMap(l => l.words.map(w => w.t)));
+  const seenFix = new Set(), corrections = allFixes.filter(([a, b]) => mergedWords.has(b) && !seenFix.has(a + '→' + b) && seenFix.add(a + '→' + b));
   state.ocr = composeOcr(merged);
   state.ocr.corrections = corrections;
   state.ocr.passTexts = reads.length > 1 ? reads.map(r => r.lines.length ? linesText(r.lines) : r.text) : [];
@@ -1023,7 +1041,7 @@ async function runOCR() {
   $('#ocrEdit').hidden = true; $('#ocrView').hidden = false; $('#recheckBtn').hidden = true; $('#editBtn').textContent = '✏️ Fix text';
   renderResults();
   state.sel = 'bw'; renderStages();
-  setStatus('Done · OCR confidence ' + Math.round(state.ocr.confidence) + '%' + (reads.length > 1 ? ' · 2 passes merged' : ''), 1);
+  setStatus('Done · OCR confidence ' + Math.round(state.ocr.confidence) + '%' + (reads.length > 1 ? ' · ' + reads.length + ' passes merged' : '') + paddleNote, 1);
 }
 function extractLines(data) {
   const lines = (data.lines || []).map(ln => ({ words: (ln.words || []).map(wd => ({ t: (wd.text || '').trim(), b: wd.bbox, c: wd.confidence == null ? 50 : wd.confidence })).filter(w => w.t) })).filter(l => l.words.length);
@@ -1036,38 +1054,65 @@ function boxIoU(a, b) {
   const inter = ix * iy, u = (a.x1 - a.x0) * (a.y1 - a.y0) + (b.x1 - b.x0) * (b.y1 - b.y0) - inter;
   return u > 0 ? inter / u : 0;
 }
-/* Merge two readings of the same image: keep the more confident version of each word,
-   and add confident words that only one pass found. */
-function mergeReads(A, B) {
-  if (!A.lines.length || !B.lines.length) return A.lines.length ? A : B;
-  // start from the pass with more recognisable ingredient words (Tesseract's own confidence can mislead)
-  const L = lexicon(), isWord = t => { const n = normText(t).replace(/[^a-z]/g, ''); return n.length >= 4 && inLex(n, L); };
+/* Merge several readings of the same image word by word.
+   For each word: a version two readers agree on wins; otherwise a real ingredient word wins;
+   otherwise the most confident one. Confident words only one reader found are added. */
+function mergeReads(reads) {
+  const rs = reads.filter(r => r.lines.length);
+  if (rs.length < 2) return rs[0] || reads[0];
+  const L = lexicon();
+  const norm = t => normText(t).replace(/[^a-z0-9]/g, '');
+  const isWord = t => { const n = norm(t); return n.length >= 4 && /^[a-z]+$/.test(n) && inLex(n, L); };
   const score = R => { let k = 0; for (const l of R.lines) for (const w of l.words) if (isWord(w.t)) k++; return k + R.conf / 100; };
-  const base = score(A) >= score(B) ? A : B, other = base === A ? B : A;
+  rs.sort((a, b) => score(b) - score(a));
+  const base = rs[0], others = rs.slice(1);
+  const area = b => Math.max(1, (b.x1 - b.x0) * (b.y1 - b.y0));
+  const ovMin = (a, b) => {                       // overlap as a share of the smaller box (PaddleOCR boxes are approximate)
+    const ix = Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0), iy = Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0);
+    return ix <= 0 || iy <= 0 ? 0 : ix * iy / Math.min(area(a), area(b));
+  };
+  const sameWord = (a, b) => {
+    const r = (a.x1 - a.x0) / Math.max(1, b.x1 - b.x0);
+    return boxIoU(a, b) > 0.3 || (ovMin(a, b) > 0.6 && r > 0.4 && r < 2.5);
+  };
   const lines = base.lines.map(l => ({ words: l.words.map(w => Object.assign({}, w)) }));
-  const ow = other.lines.flatMap(l => l.words).map(w => Object.assign({ used: false }, w));
+  const pools = others.map(R => R.lines.flatMap(l => l.words).map(w => Object.assign({ used: false }, w)));
   for (const l of lines) for (const w of l.words) {
-    let best = null, bi = 0;
-    for (const o of ow) { const v = boxIoU(w.b, o.b); if (v > bi) { bi = v; best = o; } }
-    if (best && bi > 0.3) {
-      best.used = true;
-      if (best.t !== w.t) {
-        const bw = isWord(w.t), ow = isWord(best.t);
-        if ((ow && !bw) || (ow === bw && best.c > w.c + 5)) { w.from = w.t; w.t = best.t; w.c = best.c; }
-      }
+    const cands = [w];
+    for (const pool of pools) {
+      let best = null, bs = 0;
+      for (const o of pool) { if (!sameWord(w.b, o.b)) continue; const s = boxIoU(w.b, o.b) + ovMin(w.b, o.b); if (s > bs) { bs = s; best = o; } }
+      if (best) { best.used = true; cands.push(best); }
     }
+    if (cands.length < 2) continue;
+    const groups = new Map();
+    for (const c of cands) { const k = norm(c.t); if (!k) continue; if (!groups.has(k)) groups.set(k, []); groups.get(k).push(c); }
+    let pick = w;
+    const top = [...groups.values()].sort((a, b) => b.length - a.length || Math.max(...b.map(c => c.c)) - Math.max(...a.map(c => c.c)))[0];
+    if (top && top.length >= 2) pick = top.includes(w) ? w : top.reduce((a, b) => (b.c > a.c ? b : a));
+    else {
+      const words = cands.filter(c => isWord(c.t));
+      if (words.length && !isWord(w.t)) pick = words.reduce((a, b) => (b.c > a.c ? b : a));
+      else if (!words.length || isWord(w.t)) { const hi = cands.reduce((a, b) => (b.c > a.c ? b : a)); if (hi !== w && hi.c > w.c + 5 && (isWord(hi.t) || !isWord(w.t))) pick = hi; }
+    }
+    if (pick !== w) { w.from = w.t; w.t = pick.t; w.c = pick.c; }
   }
-  for (const o of ow) {
-    if (o.used || o.c < 60 || lines.some(l => l.words.some(w => boxIoU(w.b, o.b) > 0.1))) continue;
+  for (const pool of pools) for (const o of pool) {
+    if (o.used || o.c < 60) continue;
+    if (lines.some(l => l.words.some(w => ovMin(w.b, o.b) > 0.3))) continue;
     let bl = null, bo = 0;
     for (const l of lines) {
       const y0 = Math.min(...l.words.map(w => w.b.y0)), y1 = Math.max(...l.words.map(w => w.b.y1));
       const r = (Math.min(y1, o.b.y1) - Math.max(y0, o.b.y0)) / Math.max(1, o.b.y1 - o.b.y0);
       if (r > bo) { bo = r; bl = l; }
     }
-    if (bl && bo > 0.5) { bl.words.push(o); bl.words.sort((a, b) => a.b.x0 - b.b.x0); } else lines.push({ words: [o] });
+    const lh = o.b.y1 - o.b.y0;
+    if (bl && bo > 0.5) {
+      if (bl.words.some(w => norm(w.t) === norm(o.t) && Math.abs(w.b.x0 - o.b.x0) < 2 * lh)) continue;   // same word, box drifted
+      const c = Object.assign({}, o); delete c.used; bl.words.push(c); bl.words.sort((a, b) => a.b.x0 - b.b.x0);
+    } else { const c = Object.assign({}, o); delete c.used; lines.push({ words: [c] }); }
   }
-  return { lines, text: '', conf: Math.max(A.conf, B.conf) };
+  return { lines, text: '', conf: Math.max(...rs.map(r => r.conf)) };
 }
 function composeOcr(read) {
   if (!read.lines.length) return { text: read.text, words: [], charWord: null, confidence: read.conf };
@@ -1082,6 +1127,160 @@ function composeOcr(read) {
   const text = parts.join(''), cw = new Int32Array(text.length).fill(-1);
   words.forEach((w, i) => { for (let k = w.s; k < w.e; k++) cw[k] = i; });
   return { text, words, charWord: cw, confidence: read.conf };
+}
+
+/* ====================================================================
+   PaddleOCR pass: PP-OCRv5 English text-line recognizer via ONNX Runtime Web.
+   Lines are found by our own segmentation of the straightened image, so no
+   separate detection model is needed. Model + dictionary are cached for offline use.
+   ==================================================================== */
+const ORT_VER = '1.20.1';
+const ORT_DIR = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@' + ORT_VER + '/dist/';
+const ORT_URL = ORT_DIR + 'ort.wasm.min.js';
+const PADDLE_BASE = 'https://huggingface.co/snowfluke/ppu-paddle-ocr-models/resolve/main/recognition/multi/en/v5/';
+const PADDLE_MODEL = PADDLE_BASE + 'en_PP-OCRv5_mobile_rec_infer.onnx';
+const PADDLE_DICT = PADDLE_BASE + 'ppocrv5_en_dict.txt';
+const PADDLE_CACHE = 'paddle-models-v1';
+let paddle = null, paddleLoading = null;
+
+function loadScript(src) {
+  return new Promise((res, rej) => {
+    const s = document.createElement('script'); s.src = src; s.crossOrigin = 'anonymous';
+    s.onload = res; s.onerror = () => rej(new Error('could not load ' + src.split('/').pop())); document.head.appendChild(s);
+  });
+}
+/* Fetch once, then serve from the Cache API (works offline, survives app restarts). */
+async function cachedBytes(url, onProg) {
+  let cache = null;
+  try { cache = await caches.open(PADDLE_CACHE); const hit = await cache.match(url); if (hit) return new Uint8Array(await hit.arrayBuffer()); } catch (e) { cache = null; }
+  const res = await fetch(url, { mode: 'cors' });
+  if (!res.ok) throw new Error('download failed (' + res.status + ')');
+  const total = +res.headers.get('content-length') || 0;
+  let buf;
+  if (res.body && res.body.getReader && total) {
+    const rd = res.body.getReader(), parts = []; let got = 0;
+    for (;;) { const { done, value } = await rd.read(); if (done) break; parts.push(value); got += value.length; if (onProg) onProg(got / total); }
+    buf = new Uint8Array(got); let o = 0; for (const p of parts) { buf.set(p, o); o += p.length; }
+  } else buf = new Uint8Array(await res.arrayBuffer());
+  if (cache) { try { await cache.put(url, new Response(buf)); } catch (e) {} }
+  return buf;
+}
+async function getPaddle() {
+  if (paddle) return paddle;
+  if (!paddleLoading) paddleLoading = (async () => {
+    if (!window.ort) await loadScript(ORT_URL);
+    ort.env.wasm.wasmPaths = ORT_DIR; ort.env.wasm.numThreads = 1; ort.env.wasm.proxy = false;
+    const lines = new TextDecoder().decode(await cachedBytes(PADDLE_DICT)).split(/\r?\n/);
+    while (lines.length && lines[lines.length - 1] === '') lines.pop();
+    const model = await cachedBytes(PADDLE_MODEL, f => setStatus('Downloading PaddleOCR model (first time only) · ' + Math.round(f * 100) + '%…', 0.9));
+    setStatus('Starting PaddleOCR…', 0.9);
+    const session = await ort.InferenceSession.create(model, { executionProviders: ['wasm'], graphOptimizationLevel: 'all' });
+    return { session, dict: lines };
+  })();
+  try { paddle = await paddleLoading; return paddle; } catch (e) { paddleLoading = null; throw e; }
+}
+
+/* Find text lines (and separate columns/phrases) in the straightened black & white image. */
+function segmentLines(bin, w, h, period) {
+  const P = period || 40, rows = new Float64Array(h), thr = Math.max(1, w * 0.002);
+  for (let y = 0; y < h; y++) { let c = 0; const o = y * w; for (let x = 0; x < w; x++) c += bin[o + x]; rows[y] = c; }
+  const bands = [];
+  for (let y = 0; y < h;) {
+    while (y < h && rows[y] <= thr) y++; if (y >= h) break;
+    const s = y; while (y < h && rows[y] > thr) y++; bands.push([s, y]);
+  }
+  const split = [];
+  for (const [a, b] of bands) {
+    const hb = b - a; if (hb < Math.max(5, 0.25 * P)) continue;
+    if (hb <= 1.6 * P) { split.push([a, b]); continue; }
+    const n = Math.max(2, Math.round(hb / P)); let prev = a;
+    for (let k = 1; k < n; k++) {                         // touching lines: cut at profile minima
+      const target = a + k * hb / n, r = Math.round(0.3 * P);
+      let best = Math.round(target), bv = Infinity;
+      for (let y = Math.max(prev + 1, Math.round(target - r)); y <= Math.min(b - 1, Math.round(target + r)); y++) if (rows[y] < bv) { bv = rows[y]; best = y; }
+      split.push([prev, best]); prev = best;
+    }
+    split.push([prev, b]);
+  }
+  const segs = [];
+  const colRuns = (x0, x1, y0, y1, minGap) => {
+    const runs = []; let start = -1, gap = 0;
+    for (let x = x0; x < x1; x++) {
+      let c = 0; for (let y = y0; y < y1; y++) c += bin[y * w + x];
+      if (c) { if (start < 0) start = x; gap = 0; }
+      else if (start >= 0 && ++gap >= minGap) { runs.push([start, x - gap + 1]); start = -1; gap = 0; }
+    }
+    if (start >= 0) runs.push([start, x1 - gap]);
+    return runs;
+  };
+  for (const [a, b] of split) {
+    const hb = b - a;
+    for (const [x0, x1] of colRuns(0, w, a, b, Math.round(Math.max(1.5 * hb, 0.8 * P)))) if (x1 - x0 >= 0.3 * hb) segs.push({ x0, x1, y0: a, y1: b });
+  }
+  const out = [];
+  const shorten = sg => {                                 // very long lines: split at the word gap nearest the middle
+    const hb = sg.y1 - sg.y0, wd = sg.x1 - sg.x0;
+    if (wd / hb <= 24) { out.push(sg); return; }
+    const words = colRuns(sg.x0, sg.x1, sg.y0, sg.y1, Math.max(2, Math.round(0.25 * hb)));
+    if (words.length < 2) { out.push(sg); return; }
+    const mid = (sg.x0 + sg.x1) / 2; let cut = 1, bd = Infinity;
+    for (let i = 1; i < words.length; i++) { const g = (words[i - 1][1] + words[i][0]) / 2, d = Math.abs(g - mid); if (d < bd) { bd = d; cut = i; } }
+    shorten({ x0: sg.x0, x1: words[cut - 1][1], y0: sg.y0, y1: sg.y1 });
+    shorten({ x0: words[cut][0], x1: sg.x1, y0: sg.y0, y1: sg.y1 });
+  };
+  segs.forEach(shorten);
+  return out;
+}
+
+/* Read every line with PaddleOCR. Returns the same shape as a Tesseract reading. */
+async function paddleRead(fin, bin, period, onProg) {
+  const { session, dict } = await getPaddle();
+  const segs = segmentLines(bin, fin.w, fin.h, period), lines = [];
+  let pSum = 0, pN = 0, needSoftmax = null;
+  for (let i = 0; i < segs.length; i++) {
+    if (onProg) onProg(i / segs.length);
+    const sg = segs[i], hb = sg.y1 - sg.y0, padY = Math.round(hb * 0.25), padX = Math.round(hb * 0.4);
+    const x0 = Math.max(0, sg.x0 - padX), x1 = Math.min(fin.w, sg.x1 + padX), y0 = Math.max(0, sg.y0 - padY), y1 = Math.min(fin.h, sg.y1 + padY);
+    const cw = x1 - x0, ch = y1 - y0, H = 48, W = Math.max(16, Math.min(3200, Math.round(cw * H / ch)));
+    const data = new Float32Array(3 * H * W), plane = H * W;
+    for (let y = 0; y < H; y++) {
+      const sy = y0 + (y + 0.5) * ch / H - 0.5;
+      for (let x = 0; x < W; x++) {
+        const v = sample(fin, x0 + (x + 0.5) * cw / W - 0.5, sy), n = v / 127.5 - 1, k = y * W + x;
+        data[k] = n; data[plane + k] = n; data[2 * plane + k] = n;
+      }
+    }
+    const res = await session.run({ [session.inputNames[0]]: new ort.Tensor('float32', data, [1, 3, H, W]) });
+    const o = res[session.outputNames[0]], T = o.dims[1], C = o.dims[2], p = o.data;
+    if (needSoftmax === null) { needSoftmax = false; for (let k = 0; k < C; k++) if (p[k] > 1.0001 || p[k] < -0.0001) { needSoftmax = true; break; } }
+    const spaceIdx = C >= dict.length + 2 ? dict.length + 1 : -1;
+    const chars = []; let prev = -1;
+    for (let t = 0; t < T; t++) {
+      let m = 0, mv = -Infinity; const off = t * C;
+      for (let k = 0; k < C; k++) if (p[off + k] > mv) { mv = p[off + k]; m = k; }
+      let prob = mv;
+      if (needSoftmax) { let s = 0; for (let k = 0; k < C; k++) s += Math.exp(p[off + k] - mv); prob = 1 / s; }
+      if (m !== 0 && m !== prev) {
+        const c = m === spaceIdx ? ' ' : (m - 1 < dict.length ? dict[m - 1] : '');
+        if (c) chars.push({ c, t, p: prob });
+      }
+      prev = m;
+    }
+    const step = cw / T, words = [];
+    let cur = [];
+    const flush = () => {
+      if (!cur.length) return;
+      const t = cur.map(c => c.c).join('').trim(); if (!t) { cur = []; return; }
+      const pc = cur.reduce((s, c) => s + c.p, 0) / cur.length;
+      words.push({ t, c: pc * 100, b: { x0: Math.round(x0 + cur[0].t * step), x1: Math.round(x0 + (cur[cur.length - 1].t + 1) * step), y0: sg.y0, y1: sg.y1 } });
+      pSum += pc * cur.length; pN += cur.length; cur = [];
+    };
+    for (const c of chars) { if (c.c === ' ') flush(); else cur.push(c); }
+    flush();
+    if (words.length) lines.push({ words });
+    if (i % 4 === 3) await tick();
+  }
+  return { lines, text: linesText(lines), conf: pN ? pSum / pN * 100 : 0, engine: 'paddle' };
 }
 
 /* ====================================================================
@@ -1573,8 +1772,8 @@ $('#saveImg').onclick = () => {
   }, 'image/png');
 };
 ['lang', 'psm'].forEach(id => $('#' + id).addEventListener('change', e => { store.set(id, e.target.value); schedule('ocr'); }));
-$('#ocrSrc').addEventListener('change', e => { store.set('passes', e.target.value); schedule('ocr'); });
-$('#lang').value = store.get('lang', 'eng'); $('#psm').value = store.get('psm', '3'); $('#ocrSrc').value = store.get('passes', 'both');
+$('#ocrSrc').addEventListener('change', e => { store.set('passes3', e.target.value); schedule('ocr'); });
+$('#lang').value = store.get('lang', 'eng'); $('#psm').value = store.get('psm', '3'); $('#ocrSrc').value = store.get('passes3', 'all');
 
 /* ---------- paste text (iPhone Live Text) ---------- */
 $('#pasteToggle').onclick = () => { const pnl = $('#pastePanel'); pnl.hidden = !pnl.hidden; if (!pnl.hidden) $('#pasteText').focus(); };

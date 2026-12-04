@@ -24,13 +24,13 @@ Photograph an ingredients label on your phone. The photo is converted to clean b
 2. Tap **Share** (the square with an arrow), then **Add to Home Screen**, then **Add**.
 3. Open it from the Home Screen icon. It runs full screen like an app and remembers your allergy list.
 
-The first scan needs an internet connection, because the OCR engine (about 10 MB, from cdn.jsdelivr.net) downloads then. After that it's cached, and the app should open and scan offline.
+The first scan needs an internet connection, because the OCR engines download then: Tesseract.js (about 10 MB, from cdn.jsdelivr.net) and PaddleOCR with ONNX Runtime (about 19 MB, from huggingface.co and cdn.jsdelivr.net). After that they're cached, and the app should open and scan offline. If PaddleOCR can't load, the app carries on with Tesseract alone and says so in the status line.
 
 ## Getting the most accurate results
 
 - **Paste text (most accurate):** use the iPhone's built-in Live Text. In the Camera app, point at the label, tap the Live Text button, then Select All → Copy. Tap **Paste text** in the app. This works offline.
 - **Photos:** the app warns you if a photo is blurry or has glare, and offers a retake.
-- **Two reading passes:** by default each photo is read twice (black & white and grayscale) and the results are merged word by word. You can switch to one pass under OCR settings for speed.
+- **Three reading passes:** by default each photo is read three times: twice by Tesseract (black & white and grayscale) and once by PaddleOCR's PP-OCRv5 English model. The readings are merged word by word: a word two readers agree on wins, otherwise a real ingredient word wins. You can choose fewer passes under OCR settings.
 - **Auto-correction:** unclear words that are one letter off from an ingredient name are corrected (e.g. "lecithln" → "lecithin"), and the corrections are listed under the text.
 
 ## Updating
